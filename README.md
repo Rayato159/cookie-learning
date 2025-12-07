@@ -1,7 +1,7 @@
 # 🦀🍪 Cookie Learning (QL)
 
 ## Demo
-![demo](./assets/demo.gif)
+![demo](./demo.gif)
 
 ## What's up?
 
