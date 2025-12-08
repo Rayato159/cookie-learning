@@ -26,20 +26,12 @@ const ACTIONS: [Action; 4] = [Action::Up, Action::Down, Action::Left, Action::Ri
 #[derive(Debug, Default, Resource)]
 struct IterationCounter(u32);
 
-const MAX_ITERATIONS: u32 = 30;
+const MAX_ITERATIONS: u32 = 20;
 
 #[derive(Resource)]
 struct QConfig {
     alpha: f32, // learning rate
     gamma: f32, // discount factor
-}
-
-#[derive(Message)]
-struct MoveMessage {
-    action: Action,
-    state: PosState,
-    next_state: PosState,
-    reward: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,16 +78,12 @@ fn main() {
         )
         .add_plugins(TilemapPlugin)
         .init_state::<GameState>()
-        .add_message::<MoveMessage>()
         .add_systems(
             Startup,
             (camera_setup, floor_setup, cookie_setup, crabby_setup).chain(),
         )
         .add_systems(Update, start_learning)
-        .add_systems(
-            Update,
-            (move_crabby, update_q).run_if(in_state(GameState::Training)),
-        )
+        .add_systems(Update, train.run_if(in_state(GameState::Training)))
         .add_systems(Update, test_run.run_if(in_state(GameState::Testing)))
         .add_systems(OnEnter(GameState::Pause), reset)
         .run();
@@ -192,12 +180,13 @@ fn start_learning(
     }
 }
 
-fn move_crabby(
+fn train(
     mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
-    mut move_message: MessageWriter<MoveMessage>,
     cookie_query: Query<&Cookie>,
     mut iteration_counter: ResMut<IterationCounter>,
     mut game_state: ResMut<NextState<GameState>>,
+    mut q_table: ResMut<QTable>,
+    q_config: Res<QConfig>,
 ) {
     if iteration_counter.0 >= MAX_ITERATIONS {
         game_state.set(GameState::Pause);
@@ -260,13 +249,40 @@ fn move_crabby(
         -1.0
     };
 
-    // write RL step
-    move_message.write(MoveMessage {
-        action: *action,
-        state,
-        next_state: next_state_val,
-        reward,
-    });
+    // === 1. Read old Q(s,a) ===
+    let key = (state.x, state.y, *action);
+    let old_q = *q_table.table.get(&key).unwrap_or(&0.0);
+
+    // === 2. Compute max_{a'} Q(s', a') ===
+    let max_q_next_raw = ACTIONS
+        .iter()
+        .map(|a| {
+            *q_table
+                .table
+                .get(&(next_state_val.x, next_state_val.y, *a))
+                .unwrap_or(&0.0)
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let max_q_next = if max_q_next_raw.is_infinite() {
+        0.0
+    } else {
+        max_q_next_raw
+    };
+
+    // === 3. Bellman update ===
+    let alpha = q_config.alpha;
+    let gamma = q_config.gamma;
+
+    let new_q = old_q + alpha * (reward + gamma * max_q_next - old_q);
+
+    // === 4. Write back ===
+    q_table.table.insert(key, new_q);
+
+    info!(
+        "UPDATE Q: {:?} at ({},{}) = {} → {}",
+        action, state.x, state.y, old_q, new_q
+    );
 
     // Goal checking
     if reward > 0.0 {
@@ -276,56 +292,6 @@ fn move_crabby(
         transform.translation = Vec3::new(-TILE_SIZE, -TILE_SIZE, 2.0);
 
         iteration_counter.0 += 1;
-    }
-}
-
-fn update_q(
-    mut q_table: ResMut<QTable>,
-    q_config: Res<QConfig>,
-    mut move_message: MessageReader<MoveMessage>,
-) {
-    for message in move_message.read() {
-        let MoveMessage {
-            action,
-            state,
-            next_state,
-            reward,
-        } = *message;
-
-        // === 1. Read old Q(s,a) ===
-        let key = (state.x, state.y, action);
-        let old_q = *q_table.table.get(&key).unwrap_or(&0.0);
-
-        // === 2. Compute max_{a'} Q(s', a') ===
-        let max_q_next_raw = ACTIONS
-            .iter()
-            .map(|a| {
-                *q_table
-                    .table
-                    .get(&(next_state.x, next_state.y, *a))
-                    .unwrap_or(&0.0)
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
-
-        let max_q_next = if max_q_next_raw.is_infinite() {
-            0.0
-        } else {
-            max_q_next_raw
-        };
-
-        // === 3. Bellman update ===
-        let alpha = q_config.alpha;
-        let gamma = q_config.gamma;
-
-        let new_q = old_q + alpha * (reward + gamma * max_q_next - old_q);
-
-        // === 4. Write back ===
-        q_table.table.insert(key, new_q);
-
-        info!(
-            "UPDATE Q: {:?} at ({},{}) = {} → {}",
-            action, state.x, state.y, old_q, new_q
-        );
     }
 }
 
