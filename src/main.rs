@@ -204,6 +204,11 @@ fn move_crabby(
     // Random action selection
     let mut rng = rng();
     let action = ACTIONS.choose(&mut rng).unwrap();
+    
+    let state = State {
+        x: crabby.0,
+        y: crabby.1,
+    };
 
     match action {
         Action::Up => {
@@ -232,15 +237,11 @@ fn move_crabby(
         }
     }
 
-    let state = State {
-        x: crabby.0,
-        y: crabby.1,
-    };
-
     let next_state_val = State {
         x: crabby.0,
         y: crabby.1,
     };
+    
     let reward = if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
         10.0
     } else {
@@ -293,8 +294,13 @@ fn update_q(
                     .get(&(next_state.x, next_state.y, *a))
                     .unwrap_or(&0.0)
             })
-            .fold(f32::NEG_INFINITY, f32::max)
-            .max(0.0);
+            .fold(f32::NEG_INFINITY, f32::max);
+            
+        let max_q_next = if max_q_next_raw.is_infinite() {
+            0.0
+        } else {
+            max_q_next_raw
+        };
 
         // === 3. Bellman update ===
         let alpha = q_config.alpha;
