@@ -204,7 +204,7 @@ fn move_crabby(
     // Random action selection
     let mut rng = rng();
     let action = ACTIONS.choose(&mut rng).unwrap();
-    
+
     let state = State {
         x: crabby.0,
         y: crabby.1,
@@ -241,7 +241,7 @@ fn move_crabby(
         x: crabby.0,
         y: crabby.1,
     };
-    
+
     let reward = if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
         10.0
     } else {
@@ -286,7 +286,7 @@ fn update_q(
         let old_q = *q_table.table.get(&key).unwrap_or(&0.0);
 
         // === 2. Compute max_{a'} Q(s', a') ===
-        let max_q_next = ACTIONS
+        let max_q_next_raw = ACTIONS
             .iter()
             .map(|a| {
                 *q_table
@@ -295,7 +295,7 @@ fn update_q(
                     .unwrap_or(&0.0)
             })
             .fold(f32::NEG_INFINITY, f32::max);
-            
+
         let max_q_next = if max_q_next_raw.is_infinite() {
             0.0
         } else {
