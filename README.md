@@ -28,9 +28,9 @@ cargo run
 ```
 
 ## Controls
-- **SPACE**: Start learning
-- **P**: Pause learning
-- **R**: Reset crab and cookie positions
+- **SPACE**: Start training
+- **T**: Test result
+- **R**: Reset position
 
 ## The deets
 

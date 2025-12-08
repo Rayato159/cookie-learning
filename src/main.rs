@@ -10,7 +10,8 @@ const TILE_SIZE: f32 = 128.0;
 pub enum GameState {
     #[default]
     Pause,
-    Playing,
+    Training,
+    Testing,
 }
 
 #[derive(Debug, Default, Component)]
@@ -22,6 +23,11 @@ struct Crabby(u32, u32);
 // Qlearning components
 const ACTIONS: [Action; 4] = [Action::Up, Action::Down, Action::Left, Action::Right];
 
+#[derive(Debug, Default, Resource)]
+struct IterationCounter(u32);
+
+const MAX_ITERATIONS: u32 = 30;
+
 #[derive(Resource)]
 struct QConfig {
     alpha: f32, // learning rate
@@ -31,13 +37,13 @@ struct QConfig {
 #[derive(Message)]
 struct MoveMessage {
     action: Action,
-    state: State,
-    next_state: State,
+    state: PosState,
+    next_state: PosState,
     reward: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct State {
+struct PosState {
     x: u32,
     y: u32,
 }
@@ -65,6 +71,7 @@ fn main() {
             gamma: 0.9,
         })
         .insert_resource(QTable::default())
+        .insert_resource(IterationCounter::default())
         .insert_resource(StepTimer(Timer::from_seconds(0.05, TimerMode::Repeating)))
         .add_plugins(
             DefaultPlugins
@@ -87,9 +94,10 @@ fn main() {
         .add_systems(Update, start_learning)
         .add_systems(
             Update,
-            (move_crabby, update_q).run_if(in_state(GameState::Playing)),
+            (move_crabby, update_q).run_if(in_state(GameState::Training)),
         )
-        .add_systems(Update, check_the_result.run_if(in_state(GameState::Pause)))
+        .add_systems(Update, test_run.run_if(in_state(GameState::Testing)))
+        .add_systems(OnEnter(GameState::Pause), reset)
         .run();
 }
 
@@ -172,24 +180,28 @@ fn start_learning(
     mut game_state: ResMut<NextState<GameState>>,
 ) {
     if keyboard_input.just_pressed(KeyCode::Space) {
-        game_state.set(GameState::Playing);
+        game_state.set(GameState::Training);
     }
 
-    if keyboard_input.just_pressed(KeyCode::KeyP) {
+    if keyboard_input.just_pressed(KeyCode::KeyT) {
+        game_state.set(GameState::Testing);
+    }
+
+    if keyboard_input.just_pressed(KeyCode::KeyR) {
         game_state.set(GameState::Pause);
     }
 }
 
 fn move_crabby(
-    mut timer: ResMut<StepTimer>,
-    time: Res<Time>,
     mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
     mut move_message: MessageWriter<MoveMessage>,
     cookie_query: Query<&Cookie>,
-    mut next_state: ResMut<NextState<GameState>>,
+    mut iteration_counter: ResMut<IterationCounter>,
+    mut game_state: ResMut<NextState<GameState>>,
 ) {
-    // tick timer
-    if !timer.0.tick(time.delta()).is_finished() {
+    if iteration_counter.0 >= MAX_ITERATIONS {
+        game_state.set(GameState::Pause);
+
         return;
     }
 
@@ -205,7 +217,7 @@ fn move_crabby(
     let mut rng = rng();
     let action = ACTIONS.choose(&mut rng).unwrap();
 
-    let state = State {
+    let state = PosState {
         x: crabby.0,
         y: crabby.1,
     };
@@ -237,7 +249,7 @@ fn move_crabby(
         }
     }
 
-    let next_state_val = State {
+    let next_state_val = PosState {
         x: crabby.0,
         y: crabby.1,
     };
@@ -258,13 +270,12 @@ fn move_crabby(
 
     // Goal checking
     if reward > 0.0 {
-        info!("COOKIE GET! Episode finished.");
-
-        // End game
-        next_state.set(GameState::Pause);
-
         crabby.0 = 0;
         crabby.1 = 0;
+
+        transform.translation = Vec3::new(-TILE_SIZE, -TILE_SIZE, 2.0);
+
+        iteration_counter.0 += 1;
     }
 }
 
@@ -318,18 +329,109 @@ fn update_q(
     }
 }
 
-fn check_the_result(
-    keyboard_input: Res<ButtonInput<KeyCode>>,
-    mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
+fn test_run(
+    mut timer: ResMut<StepTimer>,
+    time: Res<Time>,
+    mut crabby_query: Query<(&mut Transform, &mut Crabby)>,
+    cookie_query: Query<&Cookie>,
+    q_table: Res<QTable>,
+    current_state: Res<State<GameState>>,
 ) {
-    if keyboard_input.just_pressed(KeyCode::KeyR) {
+    if !timer.0.tick(time.delta()).is_finished() {
+        return;
+    }
+
+    let mut steps = 0;
+    let max_steps = 20; // safety stop
+
+    if *current_state == GameState::Testing {
+        let Ok(cookie) = cookie_query.single() else {
+            return;
+        };
+
         let Ok((mut transform, mut crabby)) = crabby_query.single_mut() else {
             return;
         };
 
-        crabby.0 = 0;
-        crabby.1 = 0;
+        if steps > max_steps {
+            info!("Stopped—too many steps, maybe bad Q table.");
+            return;
+        }
 
-        transform.translation = Vec3::new(-TILE_SIZE, -TILE_SIZE, 2.0);
+        steps += 1;
+
+        let state = PosState {
+            x: crabby.0,
+            y: crabby.1,
+        };
+
+        // find best action = argmax Q
+        let mut best_action = Action::Up;
+        let mut best_q = f32::NEG_INFINITY;
+
+        for a in &ACTIONS {
+            let key = (state.x, state.y, *a);
+            let q = *q_table.table.get(&key).unwrap_or(&0.0);
+
+            if q > best_q {
+                best_q = q;
+                best_action = *a;
+            }
+        }
+
+        info!(
+            "Test step {}: From {:?}, choose {:?} (Q={})",
+            steps, state, best_action, best_q
+        );
+
+        match best_action {
+            Action::Up => {
+                if crabby.1 + 1 < ROWS && transform.translation.y >= -TILE_SIZE {
+                    crabby.1 += 1;
+                    transform.translation.y += TILE_SIZE;
+                }
+            }
+            Action::Down => {
+                if crabby.1 > 0 && transform.translation.y - TILE_SIZE >= -TILE_SIZE {
+                    crabby.1 -= 1;
+                    transform.translation.y -= TILE_SIZE;
+                }
+            }
+            Action::Left => {
+                if crabby.0 > 0 && transform.translation.x - TILE_SIZE >= -TILE_SIZE {
+                    crabby.0 -= 1;
+                    transform.translation.x -= TILE_SIZE;
+                }
+            }
+            Action::Right => {
+                if crabby.0 + 1 < COLS && transform.translation.x + TILE_SIZE <= TILE_SIZE {
+                    crabby.0 += 1;
+                    transform.translation.x += TILE_SIZE;
+                }
+            }
+        }
+
+        // check cookie
+        if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
+            return;
+        }
+    } else {
+        return;
     }
+}
+
+fn reset(
+    mut crabby_query: Query<(&mut Transform, &mut Crabby)>,
+    mut iteration_counter: ResMut<IterationCounter>,
+) {
+    let Ok((mut transform, mut crabby)) = crabby_query.single_mut() else {
+        return;
+    };
+
+    crabby.0 = 0;
+    crabby.1 = 0;
+
+    transform.translation = Vec3::new(-TILE_SIZE, -TILE_SIZE, 2.0);
+
+    iteration_counter.0 = 0;
 }
