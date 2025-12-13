@@ -58,6 +58,14 @@ struct QTable {
 #[derive(Resource)]
 struct StepTimer(Timer);
 
+#[derive(Message)]
+struct UpdateQMessage {
+    state: PosState,
+    action: Action,
+    reward: f32,
+    next_state: PosState,
+}
+
 fn main() {
     App::new()
         .insert_resource(QConfig {
@@ -80,6 +88,7 @@ fn main() {
         )
         .add_plugins(TilemapPlugin)
         .init_state::<GameState>()
+        .add_message::<UpdateQMessage>()
         .add_systems(
             Startup,
             (camera_setup, floor_setup, cookie_setup, crabby_setup).chain(),
@@ -87,7 +96,10 @@ fn main() {
         .add_systems(Update, start_learning)
         .add_systems(Update, train.run_if(in_state(GameState::Training)))
         .add_systems(Update, test_run.run_if(in_state(GameState::Testing)))
-        .add_systems(Update, walk.run_if(in_state(GameState::Playing)))
+        .add_systems(
+            Update,
+            (walk, update_q).run_if(in_state(GameState::Playing)),
+        )
         .add_systems(OnEnter(GameState::Reset), reset)
         .run();
 }
@@ -190,34 +202,121 @@ fn start_learning(
 fn walk(
     keyboard_input: Res<ButtonInput<KeyCode>>,
     mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
+    mut update_q_message: MessageWriter<UpdateQMessage>,
+    cookie_query: Query<&Cookie, With<Cookie>>,
 ) {
     let Ok((mut transform, mut crabby)) = crabby_query.single_mut() else {
         return;
     };
 
+    let Ok(cookie) = cookie_query.single() else {
+        return;
+    };
+
+    let state = PosState {
+        x: crabby.0,
+        y: crabby.1,
+    };
+
+    let mut raw_action: Option<Action> = None;
+
     if keyboard_input.just_pressed(KeyCode::KeyW) {
         if crabby.1 + 1 < ROWS && transform.translation.y >= -TILE_SIZE {
             crabby.1 += 1;
             transform.translation.y += TILE_SIZE;
+            raw_action = Some(Action::Up);
         }
     }
+
     if keyboard_input.just_pressed(KeyCode::KeyS) {
         if crabby.1 > 0 && transform.translation.y - TILE_SIZE >= -TILE_SIZE {
             crabby.1 -= 1;
             transform.translation.y -= TILE_SIZE;
+            raw_action = Some(Action::Down);
         }
     }
+
     if keyboard_input.just_pressed(KeyCode::KeyA) {
         if crabby.0 > 0 && transform.translation.x - TILE_SIZE >= -TILE_SIZE {
             crabby.0 -= 1;
             transform.translation.x -= TILE_SIZE;
+            raw_action = Some(Action::Left);
         }
     }
+
     if keyboard_input.just_pressed(KeyCode::KeyD) {
         if crabby.0 + 1 < COLS && transform.translation.x + TILE_SIZE <= TILE_SIZE {
             crabby.0 += 1;
             transform.translation.x += TILE_SIZE;
+            raw_action = Some(Action::Right);
         }
+    }
+
+    let next_state = PosState {
+        x: crabby.0,
+        y: crabby.1,
+    };
+
+    let reward = if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
+        10.0
+    } else {
+        -1.0
+    };
+
+    if let Some(action) = raw_action {
+        update_q_message.write(UpdateQMessage {
+            state,
+            action,
+            reward,
+            next_state,
+        });
+    }
+}
+
+fn update_q(
+    mut messages: MessageReader<UpdateQMessage>,
+    mut q_table: ResMut<QTable>,
+    q_config: Res<QConfig>,
+) {
+    for msg in messages.read() {
+        // === 1. Read old Q(s,a) ===
+        let key = (msg.state.x, msg.state.y, msg.action);
+        let old_q = *q_table.table.get(&key).unwrap_or(&0.0);
+
+        // === 2. Compute max_{a'} Q(s', a') ===
+        let max_q_next_raw = ACTIONS
+            .iter()
+            .map(|a| {
+                *q_table
+                    .table
+                    .get(&(msg.next_state.x, msg.next_state.y, *a))
+                    .unwrap_or(&0.0)
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let max_q_next = if max_q_next_raw.is_infinite() {
+            0.0
+        } else {
+            max_q_next_raw
+        };
+
+        // === 3. Bellman update ===
+        let alpha = q_config.alpha;
+        let gamma = q_config.gamma;
+
+        let new_q = old_q + alpha * (msg.reward + gamma * max_q_next - old_q);
+        info!(
+            "{:?} = {:?} + {:?} * ({:?} + {:?} * {:?} - {:?})",
+            new_q, old_q, alpha, msg.reward, gamma, max_q_next, old_q
+        );
+
+        // === 4. Write back ===
+        q_table.table.insert(key, new_q);
+
+        info!(
+            "Q({:?}, {:?}, {:?}) = {:?} → {:?}",
+            msg.state.x, msg.state.y, msg.action, old_q, new_q
+        );
     }
 }
 
