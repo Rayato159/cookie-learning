@@ -9,9 +9,11 @@ const TILE_SIZE: f32 = 128.0;
 #[derive(States, Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GameState {
     #[default]
-    Pause,
+    Reset,
     Training,
     Testing,
+    Playing,
+    Pause,
 }
 
 #[derive(Debug, Default, Component)]
@@ -85,7 +87,8 @@ fn main() {
         .add_systems(Update, start_learning)
         .add_systems(Update, train.run_if(in_state(GameState::Training)))
         .add_systems(Update, test_run.run_if(in_state(GameState::Testing)))
-        .add_systems(OnEnter(GameState::Pause), reset)
+        .add_systems(Update, walk.run_if(in_state(GameState::Playing)))
+        .add_systems(OnEnter(GameState::Reset), reset)
         .run();
 }
 
@@ -176,7 +179,45 @@ fn start_learning(
     }
 
     if keyboard_input.just_pressed(KeyCode::KeyR) {
-        game_state.set(GameState::Pause);
+        game_state.set(GameState::Reset);
+    }
+
+    if keyboard_input.just_pressed(KeyCode::KeyP) {
+        game_state.set(GameState::Playing);
+    }
+}
+
+fn walk(
+    keyboard_input: Res<ButtonInput<KeyCode>>,
+    mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
+) {
+    let Ok((mut transform, mut crabby)) = crabby_query.single_mut() else {
+        return;
+    };
+
+    if keyboard_input.just_pressed(KeyCode::KeyW) {
+        if crabby.1 + 1 < ROWS && transform.translation.y >= -TILE_SIZE {
+            crabby.1 += 1;
+            transform.translation.y += TILE_SIZE;
+        }
+    }
+    if keyboard_input.just_pressed(KeyCode::KeyS) {
+        if crabby.1 > 0 && transform.translation.y - TILE_SIZE >= -TILE_SIZE {
+            crabby.1 -= 1;
+            transform.translation.y -= TILE_SIZE;
+        }
+    }
+    if keyboard_input.just_pressed(KeyCode::KeyA) {
+        if crabby.0 > 0 && transform.translation.x - TILE_SIZE >= -TILE_SIZE {
+            crabby.0 -= 1;
+            transform.translation.x -= TILE_SIZE;
+        }
+    }
+    if keyboard_input.just_pressed(KeyCode::KeyD) {
+        if crabby.0 + 1 < COLS && transform.translation.x + TILE_SIZE <= TILE_SIZE {
+            crabby.0 += 1;
+            transform.translation.x += TILE_SIZE;
+        }
     }
 }
 
@@ -189,7 +230,7 @@ fn train(
     q_config: Res<QConfig>,
 ) {
     if iteration_counter.0 >= MAX_ITERATIONS {
-        game_state.set(GameState::Pause);
+        game_state.set(GameState::Reset);
 
         return;
     }
@@ -302,6 +343,7 @@ fn test_run(
     cookie_query: Query<&Cookie>,
     q_table: Res<QTable>,
     current_state: Res<State<GameState>>,
+    mut game_state: ResMut<NextState<GameState>>,
 ) {
     if !timer.0.tick(time.delta()).is_finished() {
         return;
@@ -379,15 +421,17 @@ fn test_run(
 
         // check cookie
         if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
+            game_state.set(GameState::Pause);
             return;
         }
     } else {
+        game_state.set(GameState::Pause);
         return;
     }
 }
 
 fn reset(
-    mut crabby_query: Query<(&mut Transform, &mut Crabby)>,
+    mut crabby_query: Query<(&mut Transform, &mut Crabby), With<Crabby>>,
     mut iteration_counter: ResMut<IterationCounter>,
 ) {
     let Ok((mut transform, mut crabby)) = crabby_query.single_mut() else {
