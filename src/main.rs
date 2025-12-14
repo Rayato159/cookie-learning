@@ -1,6 +1,6 @@
 use bevy::{platform::collections::HashMap, prelude::*};
 use bevy_ecs_tilemap::prelude::*;
-use rand::{rng, seq::IndexedRandom};
+use rand::{Rng, rng, seq::IndexedRandom};
 
 const ROWS: u32 = 3;
 const COLS: u32 = 3;
@@ -32,8 +32,11 @@ const MAX_ITERATIONS: u32 = 20;
 
 #[derive(Resource)]
 struct QConfig {
-    alpha: f32, // learning rate
-    gamma: f32, // discount factor
+    pub alpha: f32, // learning rate
+    pub gamma: f32, // discount factor
+    pub epsilon: f32,
+    pub epsilon_min: f32,
+    pub epsilon_decay: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,6 +74,9 @@ fn main() {
         .insert_resource(QConfig {
             alpha: 0.2,
             gamma: 0.9,
+            epsilon: 1.0,
+            epsilon_min: 0.1,
+            epsilon_decay: 0.95,
         })
         .insert_resource(QTable::default())
         .insert_resource(IterationCounter::default())
@@ -326,11 +332,11 @@ fn train(
     mut iteration_counter: ResMut<IterationCounter>,
     mut game_state: ResMut<NextState<GameState>>,
     mut q_table: ResMut<QTable>,
-    q_config: Res<QConfig>,
+    mut q_config: ResMut<QConfig>,
 ) {
+    // ===== Stop condition =====
     if iteration_counter.0 >= MAX_ITERATIONS {
         game_state.set(GameState::Reset);
-
         return;
     }
 
@@ -342,96 +348,109 @@ fn train(
         return;
     };
 
-    // Random action selection
-    let mut rng = rng();
-    let action = ACTIONS.choose(&mut rng).unwrap();
-
+    // ===== Current state =====
     let state = PosState {
         x: crabby.0,
         y: crabby.1,
     };
 
+    // ===== Epsilon-Greedy Action Selection =====
+    let mut rng = rng();
+
+    let action = if rng.random::<f32>() < q_config.epsilon {
+        // Explore
+        *ACTIONS.choose(&mut rng).unwrap()
+    } else {
+        // Exploit
+        ACTIONS
+            .iter()
+            .max_by(|a, b| {
+                let qa = q_table.table.get(&(state.x, state.y, **a)).unwrap_or(&0.0);
+                let qb = q_table.table.get(&(state.x, state.y, **b)).unwrap_or(&0.0);
+                qa.partial_cmp(qb).unwrap()
+            })
+            .copied()
+            .unwrap()
+    };
+
+    // ===== Environment Step =====
     match action {
         Action::Up => {
-            if crabby.1 + 1 < ROWS && transform.translation.y >= -TILE_SIZE {
+            if crabby.1 + 1 < ROWS {
                 crabby.1 += 1;
                 transform.translation.y += TILE_SIZE;
             }
         }
         Action::Down => {
-            if crabby.1 > 0 && transform.translation.y - TILE_SIZE >= -TILE_SIZE {
+            if crabby.1 > 0 {
                 crabby.1 -= 1;
                 transform.translation.y -= TILE_SIZE;
             }
         }
         Action::Left => {
-            if crabby.0 > 0 && transform.translation.x - TILE_SIZE >= -TILE_SIZE {
+            if crabby.0 > 0 {
                 crabby.0 -= 1;
                 transform.translation.x -= TILE_SIZE;
             }
         }
         Action::Right => {
-            if crabby.0 + 1 < COLS && transform.translation.x + TILE_SIZE <= TILE_SIZE {
+            if crabby.0 + 1 < COLS {
                 crabby.0 += 1;
                 transform.translation.x += TILE_SIZE;
             }
         }
     }
 
-    let next_state_val = PosState {
+    // ===== Next state
+    let next_state = PosState {
         x: crabby.0,
         y: crabby.1,
     };
 
+    // ===== Reward =====
     let reward = if (crabby.0, crabby.1) == (cookie.0, cookie.1) {
         10.0
     } else {
         -1.0
     };
 
-    // === 1. Read old Q(s,a) ===
-    let key = (state.x, state.y, *action);
+    // ===== Read Q(s,a) =====
+    let key = (state.x, state.y, action);
     let old_q = *q_table.table.get(&key).unwrap_or(&0.0);
 
-    // === 2. Compute max_{a'} Q(s', a') ===
-    let max_q_next_raw = ACTIONS
+    // ===== max_a' Q(s', a') =====
+    let max_q_next = ACTIONS
         .iter()
         .map(|a| {
             *q_table
                 .table
-                .get(&(next_state_val.x, next_state_val.y, *a))
+                .get(&(next_state.x, next_state.y, *a))
                 .unwrap_or(&0.0)
         })
-        .fold(f32::NEG_INFINITY, f32::max);
+        .fold(0.0, f32::max);
 
-    let max_q_next = if max_q_next_raw.is_infinite() {
-        0.0
-    } else {
-        max_q_next_raw
-    };
-
-    // === 3. Bellman update ===
+    // ===== Bellman Update =====
     let alpha = q_config.alpha;
     let gamma = q_config.gamma;
 
     let new_q = old_q + alpha * (reward + gamma * max_q_next - old_q);
 
-    // === 4. Write back ===
     q_table.table.insert(key, new_q);
 
     info!(
-        "UPDATE Q: {:?} at ({},{}) = {} → {}",
-        action, state.x, state.y, old_q, new_q
+        "Q UPDATE | ε={:.3} | {:?} @ ({},{}) | {} → {}",
+        q_config.epsilon, action, state.x, state.y, old_q, new_q
     );
 
-    // Goal checking
+    // ===== Episode End =====
     if reward > 0.0 {
         crabby.0 = 0;
         crabby.1 = 0;
-
         transform.translation = Vec3::new(-TILE_SIZE, -TILE_SIZE, 2.0);
 
         iteration_counter.0 += 1;
+
+        q_config.epsilon = (q_config.epsilon * q_config.epsilon_decay).max(q_config.epsilon_min);
     }
 }
 
